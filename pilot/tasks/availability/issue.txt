@@ -1,0 +1,1 @@
+Nested reservations reopen occupied time. Return the maximal free half-open intervals in the requested window for unsorted, adjacent, overlapping, nested and out-of-window reservations. Ignore empty intervals.
