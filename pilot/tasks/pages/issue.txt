@@ -1,0 +1,1 @@
+Filtered pages sometimes contain no items even when a later page has results. Follow each opaque next cursor until None, preserve item order and duplicates, and keep cycle detection.
