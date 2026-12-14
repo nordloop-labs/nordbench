@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 TASKS = Path(__file__).resolve().parent / "tasks"
@@ -67,6 +67,43 @@ def container(image, mounts, command, timeout, *, grading=False):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
+def captured(data):
+    """TimeoutExpired may provide partial bytes, or no output at all."""
+    return data.encode() if isinstance(data, str) else (data or b"")
+
+
+def grade_tests(image, grade, dest):
+    """Require each original test script to return normally, not merely exit 0.
+
+    A candidate shares the test interpreter; this is a completion check, not
+    a tamper-proof sandbox. Human blind review remains mandatory.
+    """
+    passed = True
+    for test in ("public.py", "hidden.py"):
+        marker = "NORDBENCH_TEST_COMPLETE_" + uuid.uuid4().hex
+        completion = "\n" + marker
+        script = (
+            "import runpy; "
+            f"runpy.run_path({test!r}, run_name='__main__'); "
+            f"print({completion!r}, flush=True)"
+        )
+        try:
+            result = container(image, [(grade, "/work:ro")],
+                               ["python3", "-B", "-E", "-c", script], 30, grading=True)
+            stdout, stderr = result.stdout, result.stderr
+            lines = stdout.splitlines()
+            ok = result.returncode == 0 and bool(lines) and lines[-1] == marker.encode()
+        except subprocess.TimeoutExpired as error:
+            stdout, stderr = captured(error.stdout), captured(error.stderr)
+            stderr += b"\nGrader timed out.\n"
+            ok = False
+        (dest / f"grader-{test}.stdout.log").write_bytes(stdout)
+        (dest / f"grader-{test}.stderr.log").write_bytes(stderr)
+        passed = passed and ok
+    return passed
+
+
+
 def attempt(cfg, root, task, harness, repeat):
     ident = uuid.uuid4().hex
     dest = root / "runs" / ident
@@ -110,11 +147,15 @@ def attempt(cfg, root, task, harness, repeat):
                     shutil.copyfile(patch, grade / "subject.py")
                     for test in ("public.py", "hidden.py"):
                         shutil.copyfile(task / test, grade / test)
-                    result = container(cfg["image"], [(grade, "/work:ro")],
-                                       ["sh", "-ec", "python3 public.py && python3 hidden.py"], 30, grading=True)
-                    record["tests"] = result.returncode == 0
-                    (dest / "grader.log").write_bytes(result.stdout + result.stderr)
-        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    record["tests"] = grade_tests(cfg["image"], grade, dest)
+        except subprocess.TimeoutExpired as error:
+            # Final telemetry is not reliable for an interrupted worker.
+            (dest / "events.jsonl").write_bytes(captured(error.stdout))
+            (dest / "stderr.log").write_bytes(captured(error.stderr))
+            record.update(seconds=round(time.monotonic()-start, 2), timed_out=True,
+                          usd=None, meter_error="worker timed out; reconcile provider usage",
+                          error=str(error))
+        except (ValueError, OSError) as error:
             record["error"] = str(error)
         finally:
             save(dest / "result.json", record)
@@ -139,6 +180,60 @@ def report(root):
                               complete=ready, usd_per_accepted_patch=ratio)))
 
 
+def run_matrix(cfg, root, tasks):
+    """Admit one worker at a time against the remaining estimated budget.
+
+    Reservations are not enforced by the provider. A single worker may exceed
+    its reservation, so stop immediately after observing an overrun or unknown
+    usage and reconcile billing before further execution.
+    """
+    budget = Decimal(cfg["budget_usd"])
+    reserve = Decimal(cfg["attempt_reserve_usd"])
+    if not (budget.is_finite() and reserve.is_finite() and 0 < reserve <= budget):
+        raise ValueError("require 0 < attempt reserve <= budget")
+    spent = Decimal(0)
+    attempts = 0
+
+    def checkpoint(status, unknown=0):
+        record = dict(status=status, attempts=attempts, known_usd=str(spent),
+                      unknown_costs=unknown, budget_usd=str(budget),
+                      attempt_reserve_usd=str(reserve))
+        save(root / "execution.json", record)
+        return record
+
+    checkpoint("running")
+    for repeat in range(cfg["repeats"]):
+        for index, task in enumerate(tasks):
+            order = HARNESSES[::-1] if (index + repeat) % 2 else HARNESSES
+            for harness in order:
+                if budget - spent < reserve:
+                    return checkpoint("budget_reserve")
+                attempts += 1
+                checkpoint("attempt_in_flight", unknown=1)
+                row = attempt(cfg, root, task, harness, repeat + 1)
+                if row["usd"] is None:
+                    return checkpoint("unknown_cost", unknown=1)
+                cost = Decimal(row["usd"])
+                if not cost.is_finite() or cost < 0:
+                    return checkpoint("unknown_cost", unknown=1)
+                spent += cost
+                if cost > reserve:
+                    return checkpoint("attempt_reserve_exceeded")
+                checkpoint("running")
+    return checkpoint("complete")
+
+
+
+def money(value):
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as error:
+        raise argparse.ArgumentTypeError("expected a decimal amount") from error
+    if not amount.is_finite() or amount <= 0:
+        raise argparse.ArgumentTypeError("expected a finite positive amount")
+    return amount
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
@@ -150,6 +245,10 @@ def main():
     run.add_argument("--rates", nargs=3, required=True, metavar=("INPUT", "CACHED", "OUTPUT"))
     run.add_argument("--repeats", type=int, default=3)
     run.add_argument("--timeout", type=int, default=600)
+    run.add_argument("--budget-usd", required=True, type=money,
+                     help="maximum observed experiment spend before further admission stops")
+    run.add_argument("--attempt-reserve-usd", required=True, type=money,
+                     help="reserve this much remaining budget before starting each worker")
     sub.add_parser("report").add_argument("out", type=Path)
     args = parser.parse_args()
     if args.action == "report":
@@ -158,22 +257,23 @@ def main():
         parser.error("set OPENAI_API_KEY for both clients")
     if min(args.repeats, args.timeout) < 1 or any(not Decimal(x).is_finite() or Decimal(x) < 0 for x in args.rates):
         parser.error("invalid limits or rates")
+    if not (args.budget_usd.is_finite() and args.attempt_reserve_usd.is_finite()
+            and 0 < args.attempt_reserve_usd <= args.budget_usd):
+        parser.error("require 0 < attempt reserve <= budget")
     image = subprocess.check_output(["docker", "image", "inspect", "-f", "{{.Id}}", args.image], text=True).strip()
     tasks = sorted(TASKS.iterdir())
     cfg = dict(image=image, model=args.model, effort=args.effort, rates=args.rates, repeats=args.repeats,
-               timeout=args.timeout, tasks=[t.name for t in tasks])
+               timeout=args.timeout, tasks=[t.name for t in tasks],
+               budget_usd=str(args.budget_usd), attempt_reserve_usd=str(args.attempt_reserve_usd))
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "review").mkdir()
     save(args.out / "config.json", cfg)
     save(args.out / "decisions.json", {})
-    for repeat in range(args.repeats):
-        for index, task in enumerate(tasks):
-            order = HARNESSES[::-1] if (index + repeat) % 2 else HARNESSES
-            for harness in order:
-                row = attempt(cfg, args.out, task, harness, repeat + 1)
-                if row["usd"] is None:
-                    print("Stopped on missing accounting. Inspect the trace before spending more.")
-                    return 1
+    outcome = run_matrix(cfg, args.out, tasks)
+    print(json.dumps(outcome))
+    if outcome["status"] != "complete":
+        print("Stopped before further spending. Inspect receipts and reconcile usage.")
+        return 1
     report(args.out)
 
 
