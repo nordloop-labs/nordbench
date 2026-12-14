@@ -12,6 +12,8 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from billing import RATE_KEYS, checked, combined, rate_card, reconcile
+
 TASKS = Path(__file__).resolve().parent / "tasks"
 HARNESSES = ("freehand", "codex")
 CLI_VERSIONS = {"freehand": "0.1.5", "codex": "0.177.4"}
@@ -33,27 +35,21 @@ def save(path, data):
 def usage(harness, log, model):
     """Only price completed telemetry. A truncated run can have unreported spend."""
     events = [json.loads(line) for line in log.splitlines() if line.strip()]
+    if not events:
+        raise ValueError("empty CLI log")
     if harness == "freehand":
         last = events[-1]
         if last["type"] != "result" or last["model"] != model:
             raise ValueError("missing final result or different model")
         totals = last["usage"]
-        keys = ("input_tokens", "cached_tokens", "output_tokens")
-    else:
-        turns = [e["usage"] for e in events if e["type"] == "turn.completed"]
-        if not turns or events[-1]["type"] != "turn.completed":
-            raise ValueError("missing final turn")
-        keys = ("input_tokens", "cached_input_tokens", "output_tokens")
-        totals = {k: sum(turn[k] for turn in turns) for k in keys}
-    counts = tuple(totals[k] for k in keys)
-    if any(type(n) is not int or n < 0 for n in counts) or counts[1] > counts[0]:
-        raise ValueError("invalid usage")
-    return counts
-
-
-def price(counts, rates):
-    total, cached, output = counts
-    return sum(Decimal(rate) * n for rate, n in zip(rates, (total-cached, cached, output))) / 1_000_000
+        return checked(totals["input_tokens"], totals["cached_tokens"],
+                       totals["cache_write_tokens"], totals["output_tokens"],
+                       model_calls=totals.get("model_calls"))
+    if harness != "codex" or not events or events[-1]["type"] != "turn.completed":
+        raise ValueError("missing final turn")
+    turns = [e["usage"] for e in events if e["type"] == "turn.completed"]
+    return combined([checked(t["input_tokens"], t["cached_input_tokens"],
+                             t["cache_write_input_tokens"], t["output_tokens"]) for t in turns])
 
 
 def worker_command(harness, model, effort, prompt):
@@ -171,7 +167,7 @@ def grade_tests(image, grade, dest):
 
 
 
-def attempt(cfg, root, task, harness, repeat):
+def attempt(cfg, root, task, harness, repeat, *, seen=None):
     ident = uuid.uuid4().hex
     dest = root / "runs" / ident
     dest.mkdir(parents=True)
@@ -192,8 +188,12 @@ def attempt(cfg, root, task, harness, repeat):
             (dest / "stderr.log").write_bytes(run.stderr)
             try:
                 counts = usage(harness, run.stdout, model)
-                record.update(tokens=counts, usd=str(price(counts, cfg["rates"])))
-            except (ValueError, KeyError, IndexError, TypeError) as error:
+                record["tokens"] = counts._asdict()
+                ledger = json.loads((dest / "provider-usage.json").read_text())
+                cost, charges = reconcile(counts, ledger, cfg, harness, ident,
+                                          seen if seen is not None else set())
+                record.update(usd=str(cost), requests=charges)
+            except (ValueError, KeyError, IndexError, TypeError, OSError, AttributeError, InvalidOperation) as error:
                 record["meter_error"] = str(error)
             if run.returncode:
                 raise ValueError(f"harness exit {run.returncode}")
@@ -257,6 +257,7 @@ def provider_evidence_attested(root, cfg, rows):
 
 def report(root):
     cfg = json.loads((root / "config.json").read_text())
+    rate_card(cfg)
     rows = [(p.parent.name, json.loads(p.read_text())) for p in root.glob("runs/*/result.json")]
     decisions = json.loads((root / "decisions.json").read_text())
     attested = provider_evidence_attested(root, cfg, rows)
@@ -288,6 +289,7 @@ def run_matrix(cfg, root, tasks):
         raise ValueError("require 0 < attempt reserve <= budget")
     spent = Decimal(0)
     attempts = 0
+    seen = set()
 
     def checkpoint(status, unknown=0):
         record = dict(status=status, attempts=attempts, known_usd=str(spent),
@@ -305,7 +307,7 @@ def run_matrix(cfg, root, tasks):
                     return checkpoint("budget_reserve")
                 attempts += 1
                 checkpoint("attempt_in_flight", unknown=1)
-                row = attempt(cfg, root, task, harness, repeat + 1)
+                row = attempt(cfg, root, task, harness, repeat + 1, seen=seen)
                 if row["usd"] is None:
                     return checkpoint("unknown_cost", unknown=1)
                 cost = Decimal(row["usd"])
@@ -334,10 +336,11 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     run = sub.add_parser("run")
     run.add_argument("out", type=Path)
-    run.add_argument("--model", required=True, help="exact OpenAI model snapshot supported by both clients")
+    run.add_argument("--model", required=True, help="gpt-6-luna for the reviewed Standard card")
     run.add_argument("--image", required=True)
     run.add_argument("--effort", default="medium", choices=["low", "medium", "high"])
-    run.add_argument("--rates", nargs=3, required=True, metavar=("INPUT", "CACHED", "OUTPUT"))
+    run.add_argument("--rates", nargs=5, required=True, type=money,
+                     metavar=("INPUT", "READ", "WRITE_30M", "WRITE_12H", "OUTPUT"))
     run.add_argument("--repeats", type=int, default=3)
     run.add_argument("--timeout", type=int, default=600)
     run.add_argument("--budget-usd", required=True, type=money,
@@ -360,15 +363,21 @@ def main():
     if args.action == "preflight":
         print(json.dumps(receipt, indent=2))
         return 0
+    rates = dict(zip(RATE_KEYS, map(str, args.rates)))
+    billing = dict(model=args.model, rates=rates, billing="luna-standard-v1")
+    try:
+        rate_card(billing)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not os.environ.get("OPENAI_API_KEY"):
         parser.error("set OPENAI_API_KEY for both clients")
-    if min(args.repeats, args.timeout) < 1 or any(not Decimal(x).is_finite() or Decimal(x) < 0 for x in args.rates):
+    if min(args.repeats, args.timeout) < 1:
         parser.error("invalid limits or rates")
     if not (args.budget_usd.is_finite() and args.attempt_reserve_usd.is_finite()
             and 0 < args.attempt_reserve_usd <= args.budget_usd):
         parser.error("require 0 < attempt reserve <= budget")
     tasks = sorted(TASKS.iterdir())
-    cfg = dict(image=image, model=args.model, effort=args.effort, rates=args.rates, repeats=args.repeats,
+    cfg = dict(image=image, **billing, effort=args.effort, repeats=args.repeats,
                timeout=args.timeout, tasks=[t.name for t in tasks],
                budget_usd=str(args.budget_usd), attempt_reserve_usd=str(args.attempt_reserve_usd),
                service_tier_requested=SERVICE_TIER, cli_versions=receipt["cli_versions"])

@@ -6,14 +6,14 @@ Three independent Python regressions cover opaque pagination cursors, nested con
 
 Use a disposable Linux host with local Docker and Python 3.11+. Only for an approved live run, export a dedicated OpenAI project API key as OPENAI_API_KEY; the offline gate requires no key. Both CLIs run with the same container-level permissions and a fresh home. The worker has network and inference-key access. Keep the host Docker socket, real repositories, user credentials and organizational data outside its mount. A network allowlist at the host is appropriate for controlled measurements. Use a dedicated project and agree the actual financial exposure before running. A wall clock timeout limits duration, not dollars. The runner's budget/reservation controls are admission controls, not provider-enforced hard spending caps.
 
-From the pilot directory, build with the currently reviewed CLI versions (Freehand 0.1.5, Codex CLI 0.177.4). Select the same OpenAI model ID supported by both clients, preferably a dated snapshot, and that endpoint's standard uncached-input, cached-input and output prices in USD per million tokens. If an alias must be used, it is only a requested ID until the resolved backend snapshot is independently established. Record the price source and date alongside the output.
+From the pilot directory, build with the currently reviewed CLI versions (Freehand 0.1.5, Codex CLI 0.177.4). The reviewed billing profile supports gpt-6-luna Standard text requests only. If an alias must be used, it is only a requested ID until the resolved backend snapshot is independently established. Record the price source and date alongside the output.
 
 ```bash
 python3 -B -m unittest -v
 docker build --build-arg CODEX_VERSION=0.177.4 \
   --build-arg FREEHAND_VERSION=0.1.5 -t nordbench-pilot .
 python3 run.py preflight --image nordbench-pilot \
-  --model "${MODEL_SNAPSHOT:?}" --effort medium
+  --model "gpt-6-luna" --effort medium
 ```
 
 The preflight inspects the actual local image ID, checks both installed CLI versions, and invokes the worker argument lists with `--help` in fresh network-disabled containers without either API key or image pulls. It also executes the Freehand config bootstrap. A version mismatch, parser failure, timeout or unavailable image stops execution. The same check automatically runs before the first live worker, and its receipt is saved as `preflight.json`. This is a CLI/argument compatibility check, not a request or proof that the service accepts the model, reasoning level or service tier. In particular Codex help does not load or validate typed TOML settings.
@@ -24,16 +24,58 @@ Both workers request the same OpenAI Responses API endpoint, model, effort and e
 
 Before starting the smoke matrix, an operator must approve live egress, credentials, cost exposure and two separately budgeted minimal live probes using the same image and worker command construction (one per harness). Inspect the provider request/response evidence for the resolved model/snapshot, reasoning effort and returned service tier, and compare token usage with the CLI telemetry. If the common snapshot/settings cannot be established or either probe fails, stop and investigate; do not silently fall back or raise the budget. Probe spend is separate from the benchmark, but counts against the provider-side key/project limits. The runner does not perform those paid probes or automatically attest their success.
 
-Only after the live gate is explicitly approved, run the matrix:
+The matrix additionally requires an independent provider usage collector implementing the handoff below. This repository does not supply that collector. Do not start a live worker until the handoff is tested and live execution explicitly approved.
 
 ```bash
 python3 run.py run ../pilot-results --image nordbench-pilot \
-  --model "${MODEL_SNAPSHOT:?}" --effort medium \
-  --rates "${INPUT_USD_PER_M:?}" "${CACHED_USD_PER_M:?}" "${OUTPUT_USD_PER_M:?}" \
+  --model "gpt-6-luna" --effort medium \
+  --rates 0.10 0.01 0.125 0.25 0.50 \
   --budget-usd "${BUDGET_USD:?}" --attempt-reserve-usd "${ATTEMPT_RESERVE_USD:?}"
 ```
 
 The runner pins both harnesses to the same locally built image ID and alternates their order across tasks and repetitions. Default: 3 tasks × 3 repetitions × 2 harnesses = 18 attempts. Use --repeats 1 for a six-attempt smoke run in a separate output directory. Output directories are never overwritten. Preserve the image, exact CLI versions, model snapshot and dated price source for reproduction. Events and stderr are local research data; keep them private.
+
+## F07 accounting and private evidence
+
+The five positional `--rates` values are USD per million tokens in this order. The runner records them by name in `config.json` with `billing: luna-standard-v1`. Legacy three-rate runs require fresh reconciliation.
+
+| Key | USD/M |
+|---|---:|
+| input | 0.10 |
+| cache_read | 0.01 |
+| write_30m | 0.125 |
+| write_12h | 0.25 |
+| output | 0.50 |
+
+See [Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna) and [cache accounting](https://developers.openai.com/api/docs/guides/prompt-caching), reviewed 2026-12-15. Each request above 272,000 input tokens doubles all four input rates and multiplies output by 1.5 for the entire request. Add costs only after pricing each request. Regional processing, other tiers, additional billable tools and other pricing profiles are unsupported.
+
+The initial `runs/<id>/result.json` identifies the harness before worker launch. A trusted collector outside the worker mount must atomically publish `runs/<id>/provider-usage.json` by worker return. Bind every upstream request to the active attempt independently. Use a stable hash of each provider request ID across the entire matrix. Mark complete only after accounting for every request, including failures. Confirm the pricing profile and regional status independently. Never infer a lifetime from CLI totals. Keep all records private.
+
+```json
+{
+  "attempt_id": "<id>",
+  "harness": "codex",
+  "complete": true,
+  "requests": [{
+    "request_hash": "<stable digest>",
+    "state": "completed",
+    "returned_model": "gpt-6-luna",
+    "returned_tier": "default",
+    "regional": false,
+    "pricing": "standard_text",
+    "usage": {
+      "input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
+      "output_tokens_details": {"reasoning_tokens": 6},
+      "input_tokens_details": {
+        "cached_tokens": 20, "cache_write_tokens": 70,
+        "cache_write_tokens_details": {"ttl_30m_tokens": 30, "ttl_12h_tokens": 40}
+      }
+    }
+  }]
+}
+```
+
+The example costs $0.00001995. The meter compares input, reads, writes and output against the Freehand final result (`cache_write_tokens`) or summed Codex turns (`cache_write_input_tokens`). It also checks Freehand model calls when supplied. Each result records CLI totals and request-level charges in ledger order. Missing evidence, incomplete usage, duplicate requests or conflicting counts leave USD unknown and halt admission. The collector is trusted for completeness and authenticity. Independent post-review attestation remains required.
 
 ## Budget and incomplete attempts
 
@@ -49,7 +91,7 @@ Give a reviewer the review/ directory with its anonymous patch IDs plus the issu
 python3 run.py report ../pilot-results
 ```
 
-For each harness the numerator includes all observed token cost, including failed grades and rejected patches. The denominator counts accepted attempts across repetitions. Costs are estimated at the supplied common rate card, not invoice totals. Cached input is subtracted before pricing uncached input; reasoning tokens already included in output are not charged twice. The runner stops if final usage is missing. An incomplete matrix, unknown cost, outstanding review, zero acceptances, or missing/mismatched provider reconciliation yields a null ratio. Retain incomplete attempts and reconcile against provider billing before making a cost claim. Never pool a replacement run with the original as if the failed attempt cost nothing.
+For each harness the numerator includes all observed token cost, including failed grades and rejected patches. The denominator counts accepted attempts across repetitions. Costs are estimated at the supplied common rate card, not invoice totals. Reads and both write categories are subtracted before pricing ordinary input, and reasoning tokens already included in output are not charged twice. The runner stops if final usage is missing. An incomplete matrix, unknown cost, outstanding review, zero acceptances, or missing/mismatched provider reconciliation yields a null ratio. Retain incomplete attempts and reconcile against provider billing before making a cost claim. Never pool a replacement run with the original as if the failed attempt cost nothing.
 
 ### Provider reconciliation (after blind review)
 

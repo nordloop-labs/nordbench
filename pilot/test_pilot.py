@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import run
+from billing import LUNA_RATES
 
 
 class PilotTests(unittest.TestCase):
@@ -32,8 +33,8 @@ class PilotTests(unittest.TestCase):
                         self.assertEqual(result.returncode == 0, fixed, (task.name, name, result.stderr))
 
     def test_paired_pipeline(self):
-        model = "test-snapshot"
-        cfg = dict(model=model, effort="medium", image="test", rates=["10", "1", "20"],
+        model = "gpt-6-luna"
+        cfg = dict(model=model, effort="medium", image="test", rates=LUNA_RATES, billing="luna-standard-v1",
                    timeout=10, tasks=["overrides"], repeats=1, service_tier_requested="default")
         def fake(image, mounts, command, timeout, grading=False):
             work = mounts[0][0]
@@ -45,13 +46,21 @@ class PilotTests(unittest.TestCase):
             counts = dict(input_tokens=100, output_tokens=20)
             if command[0] == "freehand":
                 self.assertEqual(command[1:7], ["--provider", "openai-responses", "--model", model, "--effort", "medium"])
-                event = dict(type="result", model=model, usage=dict(**counts, cached_tokens=80))
+                event = dict(type="result", model=model, usage=dict(**counts, cached_tokens=80, cache_write_tokens=0))
             else:
                 self.assertIn('model_reasoning_effort="medium"', command)
                 self.assertIn('service_tier="default"', command)
                 self.assertIn('model_provider="openai"', command)
                 self.assertIn('openai_base_url="https://api.openai.com/v1"', command)
-                event = dict(type="turn.completed", usage=dict(**counts, cached_input_tokens=80))
+                event = dict(type="turn.completed", usage=dict(**counts, cached_input_tokens=80, cache_write_input_tokens=0))
+            dest = next(d for d in (root / "runs").iterdir() if not (d / "provider-usage.json").exists())
+            details = dict(cached_tokens=80, cache_write_tokens=0,
+                           cache_write_tokens_details=dict(ttl_30m_tokens=0, ttl_12h_tokens=0))
+            request = dict(request_hash=dest.name, state="completed", returned_model=model,
+                           returned_tier="default", regional=False, pricing="standard_text",
+                           usage=dict(**counts, total_tokens=120, input_tokens_details=details))
+            run.save(dest / "provider-usage.json", dict(attempt_id=dest.name, harness=command[0],
+                                                       complete=True, requests=[request]))
             return subprocess.CompletedProcess(command, 0, json.dumps(event).encode(), b"")
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(run, "container", fake):
@@ -61,7 +70,7 @@ class PilotTests(unittest.TestCase):
             for harness in run.HARNESSES:
                 row = run.attempt(cfg, root, run.TASKS / "overrides", harness, 1)
                 self.assertTrue(row["tests"])
-                self.assertEqual(row["usd"], "0.00068")
+                self.assertEqual(row["usd"], "0.0000128")
             ids = [f.stem for f in (root / "review").iterdir()]
             by_harness = {row["harness"]: [path.parent.name]
                           for path in root.glob("runs/*/result.json")
@@ -84,7 +93,7 @@ class PilotTests(unittest.TestCase):
             run.save(root / "decisions.json", dict.fromkeys(ids, "accept"))
             self.assertEqual(ratios(), [None, None], "provider settings remain unverified")
             run.save(root / "provider-verification.json", evidence)
-            self.assertEqual(ratios(), ["0.00068", "0.00068"])
+            self.assertEqual(ratios(), ["0.0000128", "0.0000128"])
             evidence["harnesses"]["codex"]["service_tier"] = "priority"
             run.save(root / "provider-verification.json", evidence)
             self.assertEqual(ratios(), [None, None], "a mismatched tier invalidates the pair")
@@ -176,7 +185,7 @@ class PilotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "results"
             argv = ["run.py", "run", str(out), "--model", "gpt-6-luna", "--image", "test",
-                    "--rates", "0.1", "0.01", "0.5", "--budget-usd", "1.5",
+                    "--rates", "0.1", "0.01", "0.125", "0.25", "0.5", "--budget-usd", "1.5",
                     "--attempt-reserve-usd", "0.25", "--repeats", "1"]
             error = subprocess.CompletedProcess(["freehand"], 2, b"", b"invalid choice")
             with patch.object(sys, "argv", argv), patch.dict(os.environ, {"OPENAI_API_KEY": "dummy"}), \
@@ -191,7 +200,7 @@ class PilotTests(unittest.TestCase):
 
     def test_worker_timeout_keeps_partial_trace_and_unknown_cost(self):
         cfg = dict(model="test-snapshot", effort="medium", image="test",
-                   rates=["10", "1", "20"], timeout=10)
+                   rates=LUNA_RATES, billing="luna-standard-v1", timeout=10)
         failure = subprocess.TimeoutExpired("worker", 10, output=b'{"type":"started"}\n',
                                             stderr=b"partial stderr")
         with tempfile.TemporaryDirectory() as tmp, patch.object(run, "container", side_effect=failure):
