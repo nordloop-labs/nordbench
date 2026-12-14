@@ -4,14 +4,29 @@ Three independent Python regressions cover opaque pagination cursors, nested con
 
 ## Prepare
 
-Use a disposable Linux host with local Docker, Python 3.11+, and a dedicated OpenAI project API key exported as OPENAI_API_KEY. Both CLIs run with the same container-level permissions and a fresh home. The worker has network and inference-key access. Keep the host Docker socket, real repositories, user credentials and organizational data outside its mount. A network allowlist at the host is appropriate for controlled measurements. Use a dedicated project and agree the actual financial exposure before running. A wall clock timeout limits duration, not dollars. The runner's budget/reservation controls are admission controls, not provider-enforced hard spending caps.
+Use a disposable Linux host with local Docker and Python 3.11+. Only for an approved live run, export a dedicated OpenAI project API key as OPENAI_API_KEY; the offline gate requires no key. Both CLIs run with the same container-level permissions and a fresh home. The worker has network and inference-key access. Keep the host Docker socket, real repositories, user credentials and organizational data outside its mount. A network allowlist at the host is appropriate for controlled measurements. Use a dedicated project and agree the actual financial exposure before running. A wall clock timeout limits duration, not dollars. The runner's budget/reservation controls are admission controls, not provider-enforced hard spending caps.
 
-From the pilot directory, select exact published CLI package versions, a dated OpenAI model ID supported by both clients, and that endpoint's standard uncached-input, cached-input and output prices in USD per million tokens. Use the same values for the whole experiment. Record your price source and date alongside the output. Both harnesses receive the same requested model ID and effort. Freehand echoes the model in its final event. The Codex usage trace does not independently attest to the backend snapshot; verify request logs for the dedicated project before interpreting small differences.
+From the pilot directory, build with the currently reviewed CLI versions (Freehand 0.1.5, Codex CLI 0.177.4). Select the same OpenAI model ID supported by both clients, preferably a dated snapshot, and that endpoint's standard uncached-input, cached-input and output prices in USD per million tokens. If an alias must be used, it is only a requested ID until the resolved backend snapshot is independently established. Record the price source and date alongside the output.
 
 ```bash
 python3 -B -m unittest -v
-docker build --build-arg CODEX_VERSION="${CODEX_VERSION:?}" \
-  --build-arg FREEHAND_VERSION="${FREEHAND_VERSION:?}" -t nordbench-pilot .
+docker build --build-arg CODEX_VERSION=0.177.4 \
+  --build-arg FREEHAND_VERSION=0.1.5 -t nordbench-pilot .
+python3 run.py preflight --image nordbench-pilot \
+  --model "${MODEL_SNAPSHOT:?}" --effort medium
+```
+
+The preflight inspects the actual local image ID, checks both installed CLI versions, and invokes the worker argument lists with `--help` in fresh network-disabled containers without either API key or image pulls. It also executes the Freehand config bootstrap. A version mismatch, parser failure, timeout or unavailable image stops execution. The same check automatically runs before the first live worker, and its receipt is saved as `preflight.json`. This is a CLI/argument compatibility check, not a request or proof that the service accepts the model, reasoning level or service tier. In particular Codex help does not load or validate typed TOML settings.
+
+### Live readiness — explicit operator approval required
+
+Both workers request the same OpenAI Responses API endpoint, model, effort and explicit Standard processing (API value `default`). Freehand uses `--provider openai-responses` and a non-secret `config.json` in fresh tmpfs HOME with `auth=api_key`; Codex uses the built-in OpenAI provider, API authentication, the explicit base URL and `-c service_tier="default"`. See the exact release sources below. Do not equate requesting these settings with receiving them.
+
+Before starting the smoke matrix, an operator must approve live egress, credentials, cost exposure and two separately budgeted minimal live probes using the same image and worker command construction (one per harness). Inspect the provider request/response evidence for the resolved model/snapshot, reasoning effort and returned service tier, and compare token usage with the CLI telemetry. If the common snapshot/settings cannot be established or either probe fails, stop and investigate; do not silently fall back or raise the budget. Probe spend is separate from the benchmark, but counts against the provider-side key/project limits. The runner does not perform those paid probes or automatically attest their success.
+
+Only after the live gate is explicitly approved, run the matrix:
+
+```bash
 python3 run.py run ../pilot-results --image nordbench-pilot \
   --model "${MODEL_SNAPSHOT:?}" --effort medium \
   --rates "${INPUT_USD_PER_M:?}" "${CACHED_USD_PER_M:?}" "${OUTPUT_USD_PER_M:?}" \
@@ -34,6 +49,35 @@ Give a reviewer the review/ directory with its anonymous patch IDs plus the issu
 python3 run.py report ../pilot-results
 ```
 
-For each harness the numerator includes all observed token cost, including failed grades and rejected patches. The denominator counts accepted attempts across repetitions. Costs are estimated at the supplied common rate card, not invoice totals. Cached input is subtracted before pricing uncached input; reasoning tokens already included in output are not charged twice. The runner stops if final usage is missing. An incomplete matrix, unknown cost, outstanding review, or zero acceptances yields a null ratio. Retain incomplete attempts and reconcile against provider billing before making a cost claim. Never pool a replacement run with the original as if the failed attempt cost nothing.
+For each harness the numerator includes all observed token cost, including failed grades and rejected patches. The denominator counts accepted attempts across repetitions. Costs are estimated at the supplied common rate card, not invoice totals. Cached input is subtracted before pricing uncached input; reasoning tokens already included in output are not charged twice. The runner stops if final usage is missing. An incomplete matrix, unknown cost, outstanding review, zero acceptances, or missing/mismatched provider reconciliation yields a null ratio. Retain incomplete attempts and reconcile against provider billing before making a cost claim. Never pool a replacement run with the original as if the failed attempt cost nothing.
 
-Sources: [Freehand usage and JSON events](https://github.com/microsoft/FreeHand/blob/main/docs/usage.md) · [Codex noninteractive mode](https://developers.openai.com/codex/noninteractive/).
+### Provider reconciliation (after blind review)
+
+CLI logs alone do not prove the actual backend model or processing tier. Review independent provider request/response records for **all** requests made by every attempt, including failed attempts. Reconcile usage and cost with provider billing. Then save a local `provider-verification.json` in the output directory using the following structure (illustrative values only):
+
+```json
+{
+  "image": "sha256:<exact image ID from config.json>",
+  "requested_model": "<model from config.json>",
+  "harnesses": {
+    "freehand": {
+      "attempt_ids": ["<every Freehand run directory ID>"],
+      "resolved_model": "<provider-verified snapshot>",
+      "reasoning_effort": "medium",
+      "service_tier": "default",
+      "evidence": "<private reference to reviewed request/response and usage evidence>"
+    },
+    "codex": {
+      "attempt_ids": ["<every Codex run directory ID>"],
+      "resolved_model": "<same provider-verified snapshot>",
+      "reasoning_effort": "medium",
+      "service_tier": "default",
+      "evidence": "<private reference to reviewed request/response and usage evidence>"
+    }
+  }
+}
+```
+
+Use the actual requested effort, the exact same resolved snapshot for both harnesses, and the complete set of attempt IDs for each; do not create an attestation from guessed settings or merely the offline receipt. If the provider evidence does not expose a required field, leave the attestation absent and treat results as descriptive/provisional. The runner checks receipt consistency only; it cannot authenticate manual evidence. Never store API keys or publish private request records. Once the attestation and reviews are in place, run `report` again; both ratios remain null on a metadata mismatch or missing attestation.
+
+Sources: [Freehand 0.1.5 configuration and processing tier](https://github.com/microsoft/FreeHand/blob/v0.1.5/docs/config.md) · [Freehand 0.1.5 CLI argument parser](https://github.com/microsoft/FreeHand/blob/v0.1.5/src/freehand/cli.py) · [Codex CLI 0.177.4 configuration schema](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/config.schema.json) · [Responses API service tier](https://developers.openai.com/api/reference/resources/responses/methods/create).

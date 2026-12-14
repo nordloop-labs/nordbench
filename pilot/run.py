@@ -14,6 +14,14 @@ from pathlib import Path
 
 TASKS = Path(__file__).resolve().parent / "tasks"
 HARNESSES = ("freehand", "codex")
+CLI_VERSIONS = {"freehand": "0.1.5", "codex": "0.177.4"}
+API_BASE = "https://api.openai.com/v1"
+SERVICE_TIER = "default"  # API spelling for explicit Standard processing
+FREEHAND_CONFIG = {
+    "provider": "openai-responses", "auth": "api_key",
+    "api_base": API_BASE, "api_key_env": "OPENAI_API_KEY",
+    "service_tier": SERVICE_TIER,
+}
 
 
 def save(path, data):
@@ -48,23 +56,82 @@ def price(counts, rates):
     return sum(Decimal(rate) * n for rate, n in zip(rates, (total-cached, cached, output))) / 1_000_000
 
 
-def container(image, mounts, command, timeout, *, grading=False):
+def worker_command(harness, model, effort, prompt):
+    if harness == "freehand":
+        return ["freehand", "--provider", FREEHAND_CONFIG["provider"], "--model", model,
+                "--effort", effort, "--json", "-p", prompt]
+    if harness == "codex":
+        return ["codex", "exec", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--json",
+                "-m", model, "-c", f'model_reasoning_effort="{effort}"',
+                "-c", f'service_tier="{SERVICE_TIER}"', "-c", 'model_provider="openai"',
+                "-c", f'openai_base_url="{API_BASE}"', "-c", 'forced_login_method="api"', prompt]
+    raise ValueError(f"unknown harness: {harness}")
+
+
+def container_command(command):
+    if command[0] != "freehand":
+        return command
+    # Freehand 0.1.5 exposes service_tier through config.json, not a CLI flag.
+    # Write only non-secret configuration into the fresh, writable tmpfs HOME.
+    script = (
+        "import os, sys; from pathlib import Path; "
+        "home = Path.home() / '.freehand'; home.mkdir(mode=0o700, parents=True, exist_ok=True); "
+        "os.environ['FREEHAND_HOME'] = str(home); "
+        "(home / 'config.json').write_text(sys.argv[1]); "
+        "os.execvp(sys.argv[2], sys.argv[2:])"
+    )
+    return ["python3", "-B", "-c", script, json.dumps(FREEHAND_CONFIG), *command]
+
+
+def container(image, mounts, command, timeout, *, grading=False, offline=False):
     name = "nordbench-" + uuid.uuid4().hex
-    args = ["docker", "run", "--rm", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}",
+    args = ["docker", "run", "--rm", "--pull=never", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
             "--memory=2g", "--cpus=2", "--read-only", "--tmpfs", "/tmp:rw,exec,mode=1777",
             "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/work"]
-    if grading:
+    env = os.environ.copy()
+    if grading or offline:
         args += ["--network=none"]
+        env.pop("OPENAI_API_KEY", None)
+        env.pop("CODEX_API_KEY", None)
     else:
         args += ["-e", "OPENAI_API_KEY", "-e", "CODEX_API_KEY"]
+        env["CODEX_API_KEY"] = env.get("OPENAI_API_KEY", "")
     for source, target in mounts:
         args += ["-v", f"{source}:{target}"]
     try:
-        return subprocess.run(args + [image] + command, capture_output=True,
-                              timeout=timeout, env={**os.environ, "CODEX_API_KEY": os.environ.get("OPENAI_API_KEY", "")})
+        return subprocess.run(args + [image] + container_command(command), capture_output=True,
+                              timeout=timeout, env=env)
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, env=env)
+
+
+def cli_preflight(image, model, effort):
+    """Keyless executable/version and argument parser probe; not a provider request."""
+    versions = {}
+    with tempfile.TemporaryDirectory() as temp:
+        mounts = [(temp, "/work:ro")]
+        for harness, expected in CLI_VERSIONS.items():
+            label = "codex-cli" if harness == "codex" else "freehand"
+            try:
+                version = container(image, mounts, [harness, "--version"], 30, offline=True)
+                output = version.stdout.decode(errors="replace").strip()
+                if version.returncode or output != f"{label} {expected}":
+                    raise ValueError(f"{harness} expected {label} {expected}; got {output!r} "
+                                     f"(exit {version.returncode})")
+                # Help goes last so the Freehand parser processes the actual options
+                # first. Codex help does not load/validate typed TOML or contact OpenAI.
+                cmd = worker_command(harness, model, effort, "offline compatibility probe")
+                probe = container(image, mounts, cmd + ["--help"], 30, offline=True)
+                if probe.returncode or not probe.stdout.strip():
+                    detail = probe.stderr.decode(errors="replace").strip()[-1000:]
+                    raise ValueError(f"{harness} CLI compatibility check failed (exit {probe.returncode}): {detail}")
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise ValueError(f"{harness} offline CLI check failed: {exc}") from exc
+            versions[harness] = expected
+    return dict(image=image, model_requested=model, effort_requested=effort,
+                service_tier_requested=SERVICE_TIER, cli_versions=versions,
+                cli_parser_check="passed", provider_verified=False)
 
 
 def captured(data):
@@ -116,11 +183,7 @@ def attempt(cfg, root, task, harness, repeat):
             shutil.copyfile(task / file, work / file)
         prompt = (task / "issue.txt").read_text().strip() + " Edit only subject.py. Run python3 public.py."
         model, effort = cfg["model"], cfg["effort"]
-        if harness == "freehand":
-            cmd = ["freehand", "--provider", "openai", "--model", model, "--effort", effort, "--json", "-p", prompt]
-        else:
-            cmd = ["codex", "exec", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--json",
-                   "-m", model, "-c", f'model_reasoning_effort="{effort}"', prompt]
+        cmd = worker_command(harness, model, effort, prompt)
         start = time.monotonic()
         try:
             run = container(cfg["image"], [(work, "/work:rw")], cmd, cfg["timeout"])
@@ -162,10 +225,41 @@ def attempt(cfg, root, task, harness, repeat):
     return record
 
 
+def provider_evidence_attested(root, cfg, rows):
+    """Require a separate operator reconciliation of every attempt, not CLI claims.
+
+    This validates receipt consistency, not authenticity. The operator must
+    inspect provider-side evidence and must not invent unavailable metadata.
+    """
+    try:
+        evidence = json.loads((root / "provider-verification.json").read_text())
+        if evidence["image"] != cfg["image"] or evidence["requested_model"] != cfg["model"]:
+            return False
+        if cfg.get("service_tier_requested") != SERVICE_TIER:
+            return False
+        snapshots = set()
+        expected = len(cfg["tasks"]) * cfg["repeats"]
+        for harness in HARNESSES:
+            receipt = evidence["harnesses"][harness]
+            ids = sorted(i for i, row in rows if row["harness"] == harness)
+            if not ids or len(ids) != expected or sorted(receipt["attempt_ids"]) != ids:
+                return False
+            if receipt["reasoning_effort"] != cfg["effort"] or receipt["service_tier"] != SERVICE_TIER:
+                return False
+            snapshot, source = receipt["resolved_model"], receipt["evidence"]
+            if not isinstance(snapshot, str) or not snapshot.strip() or not isinstance(source, str) or not source.strip():
+                return False
+            snapshots.add(snapshot)
+        return len(snapshots) == 1
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def report(root):
     cfg = json.loads((root / "config.json").read_text())
     rows = [(p.parent.name, json.loads(p.read_text())) for p in root.glob("runs/*/result.json")]
     decisions = json.loads((root / "decisions.json").read_text())
+    attested = provider_evidence_attested(root, cfg, rows)
     for harness in HARNESSES:
         group = [(i, r) for i, r in rows if r["harness"] == harness]
         accepted = sum(r["tests"] and decisions.get(i) == "accept" for i, r in group)
@@ -174,10 +268,11 @@ def report(root):
         expected = len(cfg["tasks"]) * cfg["repeats"]
         total = sum((Decimal(r["usd"]) for _, r in group if r["usd"] is not None), Decimal(0))
         ready = len(group) == expected and not pending and not unknown
-        ratio = str(total / accepted) if ready and accepted else None
+        ratio = str(total / accepted) if ready and attested and accepted else None
         print(json.dumps(dict(harness=harness, attempts=len(group), expected=expected, accepted=accepted,
                               pending_reviews=pending, unknown_costs=unknown, known_usd=str(total),
-                              complete=ready, usd_per_accepted_patch=ratio)))
+                              complete=ready, provider_evidence_attested=attested,
+                              usd_per_accepted_patch=ratio)))
 
 
 def run_matrix(cfg, root, tasks):
@@ -249,10 +344,22 @@ def main():
                      help="maximum observed experiment spend before further admission stops")
     run.add_argument("--attempt-reserve-usd", required=True, type=money,
                      help="reserve this much remaining budget before starting each worker")
+    preflight = sub.add_parser("preflight", help="keyless, network-disabled CLI compatibility check")
+    preflight.add_argument("--model", required=True)
+    preflight.add_argument("--image", required=True)
+    preflight.add_argument("--effort", default="medium", choices=["low", "medium", "high"])
     sub.add_parser("report").add_argument("out", type=Path)
     args = parser.parse_args()
     if args.action == "report":
         return report(args.out)
+    try:
+        image = subprocess.check_output(["docker", "image", "inspect", "-f", "{{.Id}}", args.image], text=True).strip()
+        receipt = cli_preflight(image, args.model, args.effort)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        parser.error(f"offline preflight failed: {exc}")
+    if args.action == "preflight":
+        print(json.dumps(receipt, indent=2))
+        return 0
     if not os.environ.get("OPENAI_API_KEY"):
         parser.error("set OPENAI_API_KEY for both clients")
     if min(args.repeats, args.timeout) < 1 or any(not Decimal(x).is_finite() or Decimal(x) < 0 for x in args.rates):
@@ -260,14 +367,15 @@ def main():
     if not (args.budget_usd.is_finite() and args.attempt_reserve_usd.is_finite()
             and 0 < args.attempt_reserve_usd <= args.budget_usd):
         parser.error("require 0 < attempt reserve <= budget")
-    image = subprocess.check_output(["docker", "image", "inspect", "-f", "{{.Id}}", args.image], text=True).strip()
     tasks = sorted(TASKS.iterdir())
     cfg = dict(image=image, model=args.model, effort=args.effort, rates=args.rates, repeats=args.repeats,
                timeout=args.timeout, tasks=[t.name for t in tasks],
-               budget_usd=str(args.budget_usd), attempt_reserve_usd=str(args.attempt_reserve_usd))
+               budget_usd=str(args.budget_usd), attempt_reserve_usd=str(args.attempt_reserve_usd),
+               service_tier_requested=SERVICE_TIER, cli_versions=receipt["cli_versions"])
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "review").mkdir()
     save(args.out / "config.json", cfg)
+    save(args.out / "preflight.json", receipt)
     save(args.out / "decisions.json", {})
     outcome = run_matrix(cfg, args.out, tasks)
     print(json.dumps(outcome))
