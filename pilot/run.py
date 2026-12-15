@@ -12,12 +12,13 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from collector import ENDPOINT, collect
 from billing import RATE_KEYS, checked, combined, rate_card, reconcile
 
 TASKS = Path(__file__).resolve().parent / "tasks"
 HARNESSES = ("freehand", "codex")
 CLI_VERSIONS = {"freehand": "0.1.5", "codex": "0.177.4"}
-API_BASE = "https://api.openai.com/v1"
+API_BASE = ENDPOINT
 SERVICE_TIER = "default"  # API spelling for explicit Standard processing
 FREEHAND_CONFIG = {
     "provider": "openai-responses", "auth": "api_key",
@@ -79,20 +80,20 @@ def container_command(command):
     return ["python3", "-B", "-c", script, json.dumps(FREEHAND_CONFIG), *command]
 
 
-def container(image, mounts, command, timeout, *, grading=False, offline=False):
+def container(image, mounts, command, timeout, *, grading=False, offline=False, relay=None):
     name = "nordbench-" + uuid.uuid4().hex
     args = ["docker", "run", "--rm", "--pull=never", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
             "--memory=2g", "--cpus=2", "--read-only", "--tmpfs", "/tmp:rw,exec,mode=1777",
             "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/work"]
-    env = os.environ.copy()
+    env = {"PATH": os.defpath}
     if grading or offline:
         args += ["--network=none"]
-        env.pop("OPENAI_API_KEY", None)
-        env.pop("CODEX_API_KEY", None)
+    elif relay:
+        args += ["--network=container:" + relay, "-e", "OPENAI_API_KEY=DUMMY_ONLY",
+                 "-e", "CODEX_API_KEY=DUMMY_ONLY"]
     else:
-        args += ["-e", "OPENAI_API_KEY", "-e", "CODEX_API_KEY"]
-        env["CODEX_API_KEY"] = env.get("OPENAI_API_KEY", "")
+        raise ValueError("controlled egress required")
     for source, target in mounts:
         args += ["-v", f"{source}:{target}"]
     try:
@@ -182,7 +183,8 @@ def attempt(cfg, root, task, harness, repeat, *, seen=None):
         cmd = worker_command(harness, model, effort, prompt)
         start = time.monotonic()
         try:
-            run = container(cfg["image"], [(work, "/work:rw")], cmd, cfg["timeout"])
+            run = collect(cfg, dest, harness, lambda relay: container(
+                cfg["image"], [(work, "/work:rw")], cmd, cfg["timeout"], relay=relay))
             record["seconds"] = round(time.monotonic()-start, 2)
             (dest / "events.jsonl").write_bytes(run.stdout)
             (dest / "stderr.log").write_bytes(run.stderr)
@@ -369,8 +371,8 @@ def main():
         rate_card(billing)
     except ValueError as exc:
         parser.error(str(exc))
-    if not os.environ.get("OPENAI_API_KEY"):
-        parser.error("set OPENAI_API_KEY for both clients")
+    if args.effort != "medium":
+        parser.error("controlled gateway requires medium effort")
     if min(args.repeats, args.timeout) < 1:
         parser.error("invalid limits or rates")
     if not (args.budget_usd.is_finite() and args.attempt_reserve_usd.is_finite()

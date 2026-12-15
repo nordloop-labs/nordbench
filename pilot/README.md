@@ -4,7 +4,7 @@ Three independent Python regressions cover opaque pagination cursors, nested con
 
 ## Prepare
 
-Use a disposable Linux host with local Docker and Python 3.11+. Only for an approved live run, export a dedicated OpenAI project API key as OPENAI_API_KEY; the offline gate requires no key. Both CLIs run with the same container-level permissions and a fresh home. The worker has network and inference-key access. Keep the host Docker socket, real repositories, user credentials and organizational data outside its mount. A network allowlist at the host is appropriate for controlled measurements. Use a dedicated project and agree the actual financial exposure before running. A wall clock timeout limits duration, not dollars. The runner's budget/reservation controls are admission controls, not provider-enforced hard spending caps.
+Run inside a disposable NIC-free Linux VM with Docker and Python 3.11+. Keep credentials, raw provider records and the fixed TLS transport on the trusted host. Never export provider keys into the VM. The worker receives dummy values and a fresh home. Its only mount is its workspace. The relay has a private serial device and shares a loopback-only network namespace with that worker. Graders and CLI probes use independent network-disabled containers. Use a dedicated project and agree the actual financial exposure before running. A wall clock timeout limits duration, not dollars. The runner's budget/reservation controls are admission controls, not provider-enforced hard spending caps.
 
 From the pilot directory, build with the currently reviewed CLI versions (Freehand 0.1.5, Codex CLI 0.177.4). The reviewed billing profile supports gpt-6-luna Standard text requests only. If an alias must be used, it is only a requested ID until the resolved backend snapshot is independently established. Record the price source and date alongside the output.
 
@@ -24,7 +24,15 @@ Both workers request the same OpenAI Responses API endpoint, model, effort and e
 
 Before starting the smoke matrix, an operator must approve live egress, credentials, cost exposure and two separately budgeted minimal live probes using the same image and worker command construction (one per harness). Inspect the provider request/response evidence for the resolved model/snapshot, reasoning effort and returned service tier, and compare token usage with the CLI telemetry. If the common snapshot/settings cannot be established or either probe fails, stop and investigate; do not silently fall back or raise the budget. Probe spend is separate from the benchmark, but counts against the provider-side key/project limits. The runner does not perform those paid probes or automatically attest their success.
 
-The matrix additionally requires an independent provider usage collector implementing the handoff below. This repository does not supply that collector. Do not start a live worker until the handoff is tested and live execution explicitly approved.
+### Controlled matrix transport
+
+The guest command below needs a separate, trusted host controller. The controller must verify the image, the NIC-free launch, the approved matrix and Standard nonregional text pricing. It must open a fresh exclusive private journal, impose a deadline and bind the existing fixed-destination serial transport to `gateway.Gateway`. Pass the exact guest configuration fields listed in `collector.collect` (excluding harness and attempt ID), the ordered harness list, the existing request policy, single-send function, response extractor and durable journal callback. The policy must reject duplicate JSON keys, hosted tools, persistence and unsupported routes. The sender records the verified pricing context and HTTP identity. The extractor must validate final SSE completion and returned settings. Use `serve(channel)` once per authorization. No host secrets, live launcher or journal belong in this repository.
+
+The relay binds loopback and checks the host acknowledgement before worker launch. Both clients target `http://127.0.0.1:8901/v1`. The relay handles WebSocket negotiation locally. Only bounded Responses POST bodies cross the serial channel. The host checks the active attempt, harness and sequence for every frame, reserves each request durably before sending, and rejects duplicate bodies within an attempt and repeated provider identities across attempts. No upstream retries are performed. The host limits an attempt to 256 requests and blocks another POST after reaching its reservation. An individual request can overrun it.
+
+After the CLI exits, the trusted wrapper requests a seal over its private control pipe. The host journals the complete ledger before returning it. The guest checks bindings and publishes it by atomic rename before the wrapper returns to the meter. Failure to open or seal stops admission. A failed handshake can leave an unknown-cost attempt checkpoint even if no worker started. Check the trusted journal before drawing any spending conclusions.
+
+Only run after explicit live approval and successful offline rehearsal.
 
 ```bash
 python3 run.py run ../pilot-results --image nordbench-pilot \
@@ -57,6 +65,7 @@ The initial `runs/<id>/result.json` identifies the harness before worker launch.
   "harness": "codex",
   "complete": true,
   "requests": [{
+    "attempt_id": "<id>", "harness": "codex", "seq": 1, "returned_effort": "medium",
     "request_hash": "<stable digest>",
     "state": "completed",
     "returned_model": "gpt-6-luna",

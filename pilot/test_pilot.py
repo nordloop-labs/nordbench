@@ -36,7 +36,7 @@ class PilotTests(unittest.TestCase):
         model = "gpt-6-luna"
         cfg = dict(model=model, effort="medium", image="test", rates=LUNA_RATES, billing="luna-standard-v1",
                    timeout=10, tasks=["overrides"], repeats=1, service_tier_requested="default")
-        def fake(image, mounts, command, timeout, grading=False):
+        def fake(image, mounts, command, timeout, grading=False, relay=None):
             work = mounts[0][0]
             if grading:
                 return subprocess.run(command, cwd=work, capture_output=True, timeout=timeout)
@@ -51,7 +51,7 @@ class PilotTests(unittest.TestCase):
                 self.assertIn('model_reasoning_effort="medium"', command)
                 self.assertIn('service_tier="default"', command)
                 self.assertIn('model_provider="openai"', command)
-                self.assertIn('openai_base_url="https://api.openai.com/v1"', command)
+                self.assertIn('openai_base_url="http://127.0.0.1:8901/v1"', command)
                 event = dict(type="turn.completed", usage=dict(**counts, cached_input_tokens=80, cache_write_input_tokens=0))
             dest = next(d for d in (root / "runs").iterdir() if not (d / "provider-usage.json").exists())
             details = dict(cached_tokens=80, cache_write_tokens=0,
@@ -63,7 +63,7 @@ class PilotTests(unittest.TestCase):
                                                        complete=True, requests=[request]))
             return subprocess.CompletedProcess(command, 0, json.dumps(event).encode(), b"")
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "container", fake):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "container", fake), patch.object(run, "collect", lambda c, d, h, launch: launch("fixture")):
             root = Path(tmp)
             (root / "review").mkdir()
             run.save(root / "config.json", cfg)
@@ -125,7 +125,7 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(payload["args"], args[1:])
             self.assertEqual(payload["config"], {"provider": "openai-responses",
                                                   "auth": "api_key",
-                                                  "api_base": "https://api.openai.com/v1",
+                                                  "api_base": "http://127.0.0.1:8901/v1",
                                                   "api_key_env": "OPENAI_API_KEY",
                                                   "service_tier": "default"})
 
@@ -203,7 +203,7 @@ class PilotTests(unittest.TestCase):
                    rates=LUNA_RATES, billing="luna-standard-v1", timeout=10)
         failure = subprocess.TimeoutExpired("worker", 10, output=b'{"type":"started"}\n',
                                             stderr=b"partial stderr")
-        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "container", side_effect=failure):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "container", side_effect=failure), patch.object(run, "collect", lambda c, d, h, launch: launch("fixture")):
             root = Path(tmp)
             (root / "review").mkdir()
             row = run.attempt(cfg, root, run.TASKS / "overrides", "codex", 1)

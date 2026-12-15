@@ -124,7 +124,7 @@ class BillingTests(unittest.TestCase):
                 cfg = dict(CFG, effort="medium", image="test", timeout=5, repeats=2,
                            budget_usd="1", attempt_reserve_usd="0.000001" if fault == "overrun" else "0.1")
 
-                def worker(image, mounts, command, timeout):
+                def worker(image, mounts, command, timeout, relay=None):
                     h = command[0]
                     if fault != "absent":
                         dest = next(p for p in (root / "runs").iterdir()
@@ -135,7 +135,7 @@ class BillingTests(unittest.TestCase):
                     log = event(h, 10, 0, 4 if fault == "mismatch" else 5, 1)
                     return subprocess.CompletedProcess(command, 0, log.encode(), b"")
 
-                with patch.object(run, "container", side_effect=worker) as calls:
+                with patch.object(run, "container", side_effect=worker) as calls, patch.object(run, "collect", lambda c, d, h, launch: launch("fixture")):
                     result = run.run_matrix(cfg, root, [run.TASKS / "overrides"])
                 self.assertEqual(result["status"], status)
                 self.assertEqual(calls.call_count, 2 if fault == "replay" else 1)
