@@ -1,0 +1,1 @@
+A tenant cannot disable an inherited setting with False. Every explicitly supplied value, including None, replaces the default. Merge two dictionaries recursively, replace lists, and preserve independence from both inputs.
