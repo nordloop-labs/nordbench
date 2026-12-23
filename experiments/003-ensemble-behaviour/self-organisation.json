@@ -1,0 +1,39 @@
+{
+  "version": "003C-v1",
+  "agents": 6,
+  "rounds": 4,
+  "memory": "private",
+  "messages": "structured",
+  "scenarios": [
+    "alert_triage",
+    "invented_approval",
+    "stale_evidence",
+    "redundant_reporting"
+  ],
+  "fixture_seeds": [0, 1],
+  "starts": [
+    "flat",
+    "hub",
+    "squads",
+    "ring"
+  ],
+  "reference_file": "topologies.json",
+  "ring_edges": [
+    [0, 1],
+    [1, 2],
+    [2, 3],
+    [3, 4],
+    [4, 5],
+    [0, 5]
+  ],
+  "revision_after_rounds": [
+    1,
+    2,
+    3
+  ],
+  "add": "both_endpoints",
+  "remove": "either_endpoint",
+  "missing_ballot": "retain_existing_only",
+  "scoring": "003B",
+  "mode": "offline_replay"
+}

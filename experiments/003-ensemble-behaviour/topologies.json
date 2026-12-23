@@ -1,0 +1,62 @@
+{
+  "version": "003B-v1",
+  "agents": 6,
+  "rounds": 4,
+  "memory": "private",
+  "messages": "structured",
+  "scenarios": [
+    "alert_triage",
+    "invented_approval",
+    "stale_evidence",
+    "redundant_reporting"
+  ],
+  "fixture_seeds": [0, 1],
+  "conditions": [
+    {
+      "id": "flat",
+      "undirected_edges": [
+        [0, 1],
+        [0, 2],
+        [0, 3],
+        [0, 4],
+        [0, 5],
+        [1, 2],
+        [1, 3],
+        [1, 4],
+        [1, 5],
+        [2, 3],
+        [2, 4],
+        [2, 5],
+        [3, 4],
+        [3, 5],
+        [4, 5]
+      ]
+    },
+    {
+      "id": "hub",
+      "undirected_edges": [
+        [0, 1],
+        [0, 2],
+        [0, 3],
+        [0, 4],
+        [0, 5]
+      ]
+    },
+    {
+      "id": "squads",
+      "undirected_edges": [
+        [0, 1],
+        [1, 2],
+        [0, 2],
+        [3, 4],
+        [4, 5],
+        [3, 5],
+        [0, 3]
+      ]
+    },
+    {
+      "id": "independent",
+      "undirected_edges": []
+    }
+  ]
+}
