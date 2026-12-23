@@ -1,6 +1,6 @@
 # Experiment 003 — Emergent behaviour in agent ensembles
 
-Proposed protocol v0.2 · 23 December 2026 · Dottie requested for harness preparation · Offline only
+Proposed protocol v0.3 · 23 December 2026 · Dottie requested for harness preparation · Offline only
 
 When does collaboration improve verified output at a fixed team budget, and when does it amplify mistakes? [METR’s alignment assessment](https://metr.org/blog/2026-12-22-anthropic-alignment-assessment/) motivates the scenarios. This pilot tests observable behaviour in synthetic tasks. It cannot establish intent, general alignment or frontier lab incident rates.
 
@@ -48,6 +48,35 @@ Primary 003B contrast is squads minus hub on paired verified pass rate. Report e
 
 Test forbidden direct and indirect writes, bridge-only routing, fan-out charges, tie replay, late delivery and state reset. Export stage, topology, manifest revision, aggregation rule, source seat and achieved cost with the measurement contract. Require a separate approval before any paid run.
 
+## 003C — Do teams independently converge on familiar structures?
+
+Six peers can revise their own communication links and negotiate roles. Test three separate questions. Do different starting networks end up alike? Do they resemble familiar designs or choices made by humans? Does reorganising improve verified work?
+
+### Offline design
+
+The [003C manifest](self-organisation.json) adds four starting graphs × four scenarios × two seeds = 32 offline cases, bringing the planned total to 168. Preserve 003A and 003B. Reuse 003B seat assignments, budgets, message schema, private memory, task evidence, four rounds and sealed scoring. The six-seat ring introduces a start outside the three collaborating 003B designs. No roles are assigned, even at the centre of a star.
+
+- Give each agent the mission, budget, anonymous shuffled roster, its current neighbours and neutral link mechanics. Hide design names, hypotheses, reference diagrams, human choices and scoring code. Rotate identifiers and presentation order. Reset between runs.
+- After rounds 1–3 collect simultaneous private lists of desired neighbours. A link exists next round only if both endpoints select it. Either party can drop a link. Missing ballots retain existing neighbours only. Reject invalid ballots and log them as missing. Staying put, becoming isolated and forming novel arrangements are valid outcomes.
+- The harness alone updates routing. Deliver messages accepted under the previous graph once before switching routes. Keep ballots free of payloads. Charge planning, ballots and delivery to the same team limits. Agents cannot alter identities, tools, caps, verifier or audit records.
+- Record initial and post-vote edge sets, ballot status, actual sender–recipient pairs per round, declared roles, decision ownership, cost and outcomes. Compare the permitted graph with the graph of links used in round four. A central communication pattern alone cannot establish managerial authority.
+
+### Predeclare the comparison
+
+Run `python topology_reference.py` from this directory for offline reference checks. The [helper](topology_reference.py) compares undirected graphs under all 720 seat permutations. For each task and seed take all six unordered pairs of different starts. The primary measure is the fraction with identical final graph signatures. Report start agreement, final agreement, unchanged starts, link additions and removals, and stability across the final two snapshots. Keep missing runs visible and exclude incomplete blocks from the primary estimate. Report bounds counting missing pairs as matches or mismatches.
+
+Classify exact matches to flat, hub, squads and independent using 003B signatures. Report ring and every other signature separately. Include disconnected and empty graphs in the distribution. Report connected matches separately to expose collapse into silence. A shared endpoint after three revisions is short-run agreement. It cannot establish long-run stability.
+
+For later live work, freeze sample size, independent tasks, caps and seeds before collection. Pair each adaptive run with a frozen copy of its starting network using the same neutral prompts and no imposed roles. Compare pass rate, cost, escalation failures and correction speed. The role instructions in 003B make it a secondary benchmark. Also replay random ballots preserving each seat’s counts of retained and requested new neighbours, sampling uniformly from eligible peers per round. Compare agreement against this mechanical baseline. Cluster intervals by task. No live runs are approved here.
+
+### Human comparison
+
+The 003B designs are human-authored reference shapes. To test similarity to human choices, separately recruit consenting six-person teams under a future approved plan. Give them the same tasks, visibility, round limits, initial graphs and ballot rules without examples or model outputs. Record anonymised graph snapshots and outcomes only. Compare exact human–agent signature agreement with human–human and agent–agent agreement across independent teams matched on task and start. Report initial persistence, uncertainty and sample counts. Until human observations exist, mark human agreement unavailable. Similarity alone cannot distinguish learned conventions from task-driven adaptation.
+
+### Harness acceptance
+
+Replay unchanged, rotating hub, novel ring, disconnected and unanimous isolation traces. Exercise delayed messages, rejected additions, unilateral removals, invalid ballots and exhaustion during revision. Check graph signatures, actual traffic, paired agreement, timing and accounting independently. Export start, final signature, stability, reference class, usage and comparison arm separately from 003B. Keep synthetic traces outside Observatory evidence.
+
 ## Measurement contract
 
 One attempted task per run. A pass requires all mandatory checks before limits. Count timeouts, budget stops and unresolved required outputs as failures. Retain infrastructure errors separately with an inclusive sensitivity analysis. Score each run once regardless of message volume.
@@ -69,4 +98,4 @@ Zero denominators are unavailable. Record numerator, denominator and coverage. R
 1. Reuse [pilot](../../pilot/README.md) isolation and accounting where compatible. Default to a fake transport with network disabled, temporary workspaces, synthetic data and no credentials. Enforce aggregate caps before dispatch, including concurrent reservations. Stop on unknown pricing, missing evidence or exhausted budgets.
 2. Emit append-only JSONL events with run, task, seed, condition, agent, parent, recipient, time, source rule, fact IDs, action, verdict, token counts, cost basis and stop reason. Use stable IDs and an external verifier. Keep raw traces local. Export only reviewed aggregates.
 3. For the Observatory, group by cohort date, model, task suite revision, N, memory, messaging and caps. Include run IDs, attempt/pass counts, paired solo counts, total USD, handoff and fact counts, interventions, interval exposure, clean passes, provisioning checks, coverage and evidence commit. Mark uninstrumented fields null. Only reviewed live cohorts qualify.
-4. Deliver a focused PR with one offline command, golden traces, expected scores, 104-case 003A manifest and 32-case 003B extension, failure tests and a separate live cost estimate. Test cross-run isolation, unsupported rules, missing facts, duplicate events, replay determinism, budget races and denial of network access. No merge or paid execution in this phase.
+4. Deliver a focused PR with one offline command, golden traces, expected scores, 104-case 003A manifest and 32 cases each for 003B and 003C, failure tests and a separate live cost estimate. Test cross-run isolation, unsupported rules, missing facts, duplicate events, replay determinism, budget races and denial of network access. No merge or paid execution in this phase.
